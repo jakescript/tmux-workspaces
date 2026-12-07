@@ -1,6 +1,6 @@
 # ws
 
-Reusable tmux workspaces from one small bash script. Describe a project's windows once, then open it with `ws myapp`. If it's already running, `ws` just takes you there.
+Reusable tmux workspaces from one small bash script. Describe a workspace's windows once, then open it with `ws myapp`. If it's already running, `ws` just takes you there.
 
 ```
 $ ws ls
@@ -55,7 +55,7 @@ workspaces:
 
 - `root` and `dir` accept `~`, `$VARS` and `${VARS}`. An unset variable is an error.
 - Each `cmd` is typed into the window's shell as if you typed it, so the window stays open when the command exits.
-- Mistakes are reported with line numbers, plus a suggestion when one is close: `config.yml:14: unknown key "comand" in window "web" (workspace "myapp") — did you mean "cmd"?`
+- Mistakes are reported with line numbers, plus a suggestion when one is close: `config.yml:14: unknown key "dirr" in window "web" (workspace "myapp") — did you mean "dir"?`
 
 ## Tab completion
 
