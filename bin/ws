@@ -1,0 +1,735 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly WS_VERSION="0.1.0"
+readonly WS_CONFIG="${WS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ws/config.yml}"
+readonly SUBCOMMANDS="new ls kill restart edit check help version"
+readonly WORKSPACE_KEYS="root startup_window windows"
+readonly WINDOW_KEYS="name dir cmd"
+
+# yq prints one shell command per config node. Every value is prefixed with "x"
+# before @sh-quoting so empty strings survive; the handlers strip it again.
+readonly YQ_PROGRAM='
+  [
+    "_top " + ("x" + (.workspaces | tag) | @sh),
+    (select(tag == "!!map") | keys | .[] | select(. != "workspaces") |
+      "_topkey " + ("x" + . | @sh) + " " + (line | tostring)),
+    (.workspaces | select(tag == "!!map") | to_entries | map([
+      "_ws " + ("x" + (.key | tostring) | @sh) + " " + (.key | line | tostring) + " " + ("x" + (.value | tag) | @sh),
+      (.value | select(tag == "!!map") | keys | .[] | "_key " + ("x" + . | @sh) + " " + (line | tostring)),
+      (.value | select(tag == "!!map") |
+        "_root " + ("x" + (.root // "" | tostring) | @sh) + " " + ("x" + (.root | tag) | @sh)),
+      (.value | select(tag == "!!map") |
+        "_startup " + ("x" + (.startup_window // "" | tostring) | @sh) + " " + ("x" + (.startup_window | tag) | @sh)),
+      (.value | select(tag == "!!map") | "_windows " + ("x" + (.windows | tag) | @sh)),
+      (.value | select(tag == "!!map") | .windows | select(tag == "!!seq") | map([
+        "_win " + ("x" + tag | @sh) + " " + (line | tostring),
+        (select(tag == "!!map") |
+          "_wname " + ("x" + (.name // "" | tostring) | @sh) + " " + ("x" + (.name | tag) | @sh)),
+        (select(tag == "!!map") | keys | .[] | "_wkey " + ("x" + . | @sh) + " " + (line | tostring)),
+        (select(tag == "!!map") |
+          "_wdir " + ("x" + (.dir // "" | tostring) | @sh) + " " + ("x" + (.dir | tag) | @sh)),
+        (select(tag == "!!map") | "_wcmd " + ("x" + (.cmd | tag) | @sh)),
+        (select(tag == "!!map") | .cmd | select(tag == "!!str") | "_cmd " + ("x" + . | @sh) + " x!!str"),
+        (select(tag == "!!map") | .cmd | select(tag == "!!seq") | .[] |
+          "_cmd " + ("x" + (. | tostring) | @sh) + " " + ("x" + tag | @sh))
+      ] | join("\n")) | .[])
+    ] | join("\n")) | .[])
+  ] | .[]
+'
+
+die() {
+  printf 'ws: %s\n' "$*" >&2
+  exit 1
+}
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"
+}
+
+check_deps() {
+  require tmux "https://github.com/tmux/tmux"
+  require yq "https://github.com/mikefarah/yq"
+}
+
+use_color() {
+  [[ -t 1 && -z "${NO_COLOR:-}" ]]
+}
+
+contains() {
+  local needle=$1 item
+  shift
+  for item in "$@"; do
+    [[ "$item" == "$needle" ]] && return 0
+  done
+  return 1
+}
+
+distance() {
+  local a=$1 b=$2 i j cost best
+  local -a prev cur
+  for ((j = 0; j <= ${#b}; j++)); do prev[j]=$j; done
+  for ((i = 1; i <= ${#a}; i++)); do
+    cur=("$i")
+    for ((j = 1; j <= ${#b}; j++)); do
+      cost=1
+      [[ "${a:i-1:1}" == "${b:j-1:1}" ]] && cost=0
+      best=$((prev[j] + 1))
+      if ((cur[j - 1] + 1 < best)); then best=$((cur[j - 1] + 1)); fi
+      if ((prev[j - 1] + cost < best)); then best=$((prev[j - 1] + cost)); fi
+      cur[j]=$best
+    done
+    prev=("${cur[@]}")
+  done
+  echo "${prev[${#b}]}"
+}
+
+suggest() {
+  local word=$1 candidate best="" best_distance=99 d limit=2
+  shift
+  ((${#word} <= 3)) && limit=1
+  for candidate in "$@"; do
+    d=$(distance "$word" "$candidate")
+    if ((d < best_distance)); then
+      best=$candidate
+      best_distance=$d
+    fi
+  done
+  if ((best_distance <= limit)); then
+    printf ' — did you mean "%s"?' "$best"
+  fi
+}
+
+display_path() {
+  case $1 in
+    "$HOME") echo "~" ;;
+    "$HOME"/*) echo "~/${1#"$HOME"/}" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+expand_path() {
+  local path=$1 out="" pattern='\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)' match name
+  case $path in
+    "~") path=$HOME ;;
+    "~/"*) path=$HOME/${path#"~/"} ;;
+  esac
+  while [[ $path =~ $pattern ]]; do
+    match=${BASH_REMATCH[0]}
+    name=${BASH_REMATCH[1]:-${BASH_REMATCH[2]}}
+    if [[ -z "${!name+set}" ]]; then
+      echo "\$$name is not set"
+      return 1
+    fi
+    out+=${path%%"$match"*}${!name}
+    path=${path#*"$match"}
+  done
+  echo "$out$path"
+}
+
+resolve_dir() {
+  local raw=$1 base=$2 path
+  path=$(expand_path "$raw") || { echo "$path"; return 1; }
+  if [[ "$path" != /* ]]; then
+    if [[ -z "$base" ]]; then
+      echo "\"$raw\" must start with / or ~"
+      return 1
+    fi
+    path=$base/$path
+  fi
+  if [[ ! -d "$path" ]]; then
+    echo "directory \"$(display_path "$path")\" does not exist"
+    return 1
+  fi
+  echo "${path%/}"
+}
+
+reset_config() {
+  CONFIG_ERRORS=""
+  LINE_OFFSET=0
+  W_NAME=() W_LINE=() W_ROOT_RAW=() W_ROOT=() W_STARTUP=() W_ERRORS=() W_WIN_FIRST=() W_WIN_COUNT=()
+  N_NAME=() N_DIR=() N_LINE=() N_CMD_FIRST=() N_CMD_COUNT=()
+  CMDS=()
+  cur=-1
+  win=-1
+}
+
+config_error() {
+  CONFIG_ERRORS+="$WS_CONFIG:$1: $2"$'\n'
+}
+
+ws_error() {
+  local line=$1
+  ((line > 0)) || line=${W_LINE[cur]}
+  W_ERRORS[cur]+="$WS_CONFIG:$line: $2"$'\n'
+}
+
+where() {
+  local in="workspace \"${W_NAME[cur]}\""
+  ((win >= 0)) && [[ -n "${N_NAME[win]}" ]] && in="window \"${N_NAME[win]}\" ($in)"
+  echo "$in"
+}
+
+_top() {
+  case ${1#x} in
+    '' | '!!map' | '!!null') ;;
+    *) config_error 1 '"workspaces" must be a map of workspace names' ;;
+  esac
+}
+
+_topkey() {
+  local key=${1#x}
+  config_error $(($2 + LINE_OFFSET)) "unknown top-level key \"$key\"$(suggest "$key" workspaces)"
+}
+
+_ws() {
+  local name=${1#x} line=$(($2 + LINE_OFFSET))
+  cur=$((cur + 1))
+  win=-1
+  W_NAME[cur]=$name
+  W_LINE[cur]=$line
+  W_ROOT_RAW[cur]=""
+  W_ROOT[cur]=""
+  W_STARTUP[cur]=""
+  W_ERRORS[cur]=""
+  W_WIN_FIRST[cur]=${#N_NAME[@]}
+  W_WIN_COUNT[cur]=0
+  if [[ -z "$name" || "$name" == -* || "$name" == *[.:]* || "$name" == *[[:space:]]* ]]; then
+    ws_error "$line" "invalid workspace name \"$name\" (no spaces, \".\" or \":\", and it can't start with \"-\")"
+  elif contains "$name" $SUBCOMMANDS; then
+    ws_error "$line" "workspace name \"$name\" is reserved for the \"ws $name\" command"
+  fi
+  [[ ${3#x} == '!!map' ]] || ws_error "$line" "workspace \"$name\" must be a map with a root"
+}
+
+_key() {
+  local key=${1#x}
+  contains "$key" $WORKSPACE_KEYS && return 0
+  ws_error $(($2 + LINE_OFFSET)) "unknown key \"$key\" in $(where)$(suggest "$key" $WORKSPACE_KEYS)"
+}
+
+_root() {
+  local raw=${1#x} tag=${2#x} path
+  W_ROOT_RAW[cur]=$raw
+  if [[ -z "$tag" ]]; then
+    ws_error 0 "$(where) is missing a root"
+  elif [[ "$tag" == '!!null' || -z "$raw" ]]; then
+    ws_error 0 "root of $(where) is empty (for your home folder write root: \"~\")"
+  elif [[ "$tag" != '!!str' ]]; then
+    ws_error 0 "root of $(where) must be a path"
+  elif path=$(resolve_dir "$raw" ""); then
+    W_ROOT[cur]=$path
+  else
+    ws_error 0 "root of $(where): $path"
+  fi
+}
+
+_startup() {
+  case ${2#x} in
+    '' | '!!null') ;;
+    '!!str' | '!!int') W_STARTUP[cur]=${1#x} ;;
+    *) ws_error 0 "startup_window of $(where) must be a window name" ;;
+  esac
+}
+
+_windows() {
+  case ${1#x} in
+    '' | '!!seq' | '!!null') ;;
+    *) ws_error 0 "windows of $(where) must be a list" ;;
+  esac
+}
+
+_win() {
+  win=${#N_NAME[@]}
+  N_NAME[win]=""
+  N_DIR[win]=${W_ROOT[cur]}
+  N_LINE[win]=$(($2 + LINE_OFFSET))
+  N_CMD_FIRST[win]=${#CMDS[@]}
+  N_CMD_COUNT[win]=0
+  W_WIN_COUNT[cur]=$((W_WIN_COUNT[cur] + 1))
+  [[ ${1#x} == '!!map' ]] || ws_error "${N_LINE[win]}" "each window in $(where) must be a map with a name"
+}
+
+_wname() {
+  local name=${1#x} i
+  if [[ -z "$name" ]]; then
+    ws_error "${N_LINE[win]}" "a window in $(where) is missing a name"
+    return 0
+  fi
+  for ((i = W_WIN_FIRST[cur]; i < win; i++)); do
+    if [[ "${N_NAME[i]}" == "$name" ]]; then
+      ws_error "${N_LINE[win]}" "window name \"$name\" is used twice in $(where)"
+      break
+    fi
+  done
+  N_NAME[win]=$name
+}
+
+_wkey() {
+  local key=${1#x}
+  contains "$key" $WINDOW_KEYS && return 0
+  ws_error $(($2 + LINE_OFFSET)) "unknown key \"$key\" in $(where)$(suggest "$key" $WINDOW_KEYS)"
+}
+
+_wdir() {
+  local raw=${1#x} tag=${2#x} path
+  [[ -z "$tag" || "$tag" == '!!null' ]] && return 0
+  if [[ "$tag" != '!!str' ]]; then
+    ws_error "${N_LINE[win]}" "dir of $(where) must be a path"
+  elif [[ -z "${W_ROOT[cur]}" && "$raw" != [/~\$]* ]]; then
+    return 0
+  elif path=$(resolve_dir "$raw" "${W_ROOT[cur]}"); then
+    N_DIR[win]=$path
+  else
+    ws_error "${N_LINE[win]}" "dir of $(where): $path"
+  fi
+}
+
+_wcmd() {
+  case ${1#x} in
+    '' | '!!null' | '!!str' | '!!seq') ;;
+    *) ws_error "${N_LINE[win]}" "cmd of $(where) must be a command or a list of commands" ;;
+  esac
+}
+
+_cmd() {
+  case ${2#x} in
+    '!!str' | '!!int' | '!!float' | '!!bool')
+      CMDS[${#CMDS[@]}]=${1#x}
+      N_CMD_COUNT[win]=$((N_CMD_COUNT[win] + 1))
+      ;;
+    *) ws_error "${N_LINE[win]}" "each cmd of $(where) must be a single command" ;;
+  esac
+}
+
+check_startup_windows() {
+  local i j names
+  for ((cur = 0; cur < ${#W_NAME[@]}; cur++)); do
+    [[ -n "${W_STARTUP[cur]}" ]] || continue
+    names=()
+    for ((j = W_WIN_FIRST[cur]; j < W_WIN_FIRST[cur] + W_WIN_COUNT[cur]; j++)); do
+      names[${#names[@]}]=${N_NAME[j]}
+    done
+    if ! contains "${W_STARTUP[cur]}" ${names[@]+"${names[@]}"}; then
+      win=-1
+      i=${W_STARTUP[cur]}
+      ws_error 0 "startup_window \"$i\" of $(where) is not one of its windows$(suggest "$i" ${names[@]+"${names[@]}"})"
+    fi
+  done
+}
+
+count_leading_comments() {
+  local line n=0
+  while IFS= read -r line; do
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] || break
+    n=$((n + 1))
+  done <"$WS_CONFIG"
+  echo "$n"
+}
+
+load_config() {
+  local records
+  [[ -f "$WS_CONFIG" ]] || die "no config at $(display_path "$WS_CONFIG") — create one with \"ws new\" or \"ws edit\""
+  reset_config
+  LINE_OFFSET=$(count_leading_comments)
+  records=$(yq "$YQ_PROGRAM" "$WS_CONFIG" 2>&1) ||
+    die "can't read $(display_path "$WS_CONFIG"): ${records#Error: }
+    (if the YAML looks fine, make sure yq is mikefarah/yq v4: https://github.com/mikefarah/yq)"
+  eval "$records"
+  check_startup_windows
+}
+
+find_workspace() {
+  local name=$1 i
+  for ((i = 0; i < ${#W_NAME[@]}; i++)); do
+    if [[ "${W_NAME[i]}" == "$name" ]]; then
+      WS_INDEX=$i
+      return 0
+    fi
+  done
+  die "unknown workspace \"$name\"$(suggest "$name" ${W_NAME[@]+"${W_NAME[@]}"})"
+}
+
+require_valid_config() {
+  [[ -z "$CONFIG_ERRORS" ]] || die "config has errors (run \"ws check\"):
+${CONFIG_ERRORS%$'\n'}"
+}
+
+require_valid_workspace() {
+  [[ -z "${W_ERRORS[$1]}" ]] || die "workspace \"${W_NAME[$1]}\" has errors:
+${W_ERRORS[$1]%$'\n'}"
+}
+
+session_running() {
+  tmux has-session -t "=$1" 2>/dev/null
+}
+
+current_session() {
+  [[ -n "${TMUX:-}" ]] && tmux display-message -p '#S' 2>/dev/null
+}
+
+attach() {
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "=$1"
+  else
+    tmux attach-session -t "=$1"
+  fi
+}
+
+send_commands() {
+  local target=$1 window=$2 c
+  for ((c = N_CMD_FIRST[window]; c < N_CMD_FIRST[window] + N_CMD_COUNT[window]; c++)); do
+    tmux send-keys -t "$target" -l -- "${CMDS[c]}" || return 1
+    tmux send-keys -t "$target" Enter || return 1
+  done
+}
+
+build_session() {
+  local i=$1 name=${W_NAME[$1]} first=${W_WIN_FIRST[$1]} count=${W_WIN_COUNT[$1]}
+  local ids session window target startup_target="" w
+  if ((count == 0)); then
+    tmux new-session -d -s "$name" -c "${W_ROOT[i]}"
+    return
+  fi
+  ids=$(tmux new-session -d -P -F '#{session_id} #{window_id}' -s "$name" -n "${N_NAME[first]}" -c "${N_DIR[first]}") || return 1
+  session=${ids% *}
+  for ((w = first; w < first + count; w++)); do
+    if ((w == first)); then
+      target=${ids#* }
+    else
+      target=$(tmux new-window -d -P -F '#{window_id}' -t "$session:" -n "${N_NAME[w]}" -c "${N_DIR[w]}") || return 1
+    fi
+    send_commands "$target" "$w" || return 1
+    [[ "${N_NAME[w]}" == "${W_STARTUP[i]}" ]] && startup_target=$target
+  done
+  tmux select-window -t "${startup_target:-${ids#* }}"
+}
+
+launch() {
+  local i=$1 detach=$2 name=${W_NAME[$1]}
+  require_valid_workspace "$i"
+  if ! session_running "$name"; then
+    if ! build_session "$i"; then
+      tmux kill-session -t "=$name" 2>/dev/null || true
+      die "tmux failed while building \"$name\"; nothing was left running"
+    fi
+  fi
+  [[ -n "$detach" ]] || attach "$name"
+}
+
+cmd_launch() {
+  local name=$1 detach=""
+  shift
+  while (($# > 0)); do
+    case $1 in
+      -d | --detach) detach=1 ;;
+      *) die "unexpected argument \"$1\" (usage: ws <workspace> [--detach])" ;;
+    esac
+    shift
+  done
+  load_config
+  require_valid_config
+  find_workspace "$name"
+  launch "$WS_INDEX" "$detach"
+}
+
+cmd_kill() {
+  load_config
+  find_workspace "$1"
+  session_running "$1" || die "workspace \"$1\" is not running"
+  tmux kill-session -t "=$1"
+  echo "killed $1"
+}
+
+cmd_restart() {
+  local name=$1
+  load_config
+  require_valid_config
+  find_workspace "$name"
+  require_valid_workspace "$WS_INDEX"
+  if [[ "$(current_session || true)" == "$name" ]]; then
+    die "you're inside \"$name\"; switch to another session or detach, then run: ws restart $name"
+  fi
+  if session_running "$name"; then
+    tmux kill-session -t "=$name"
+  fi
+  launch "$WS_INDEX" ""
+}
+
+cmd_ls() {
+  local i status width_name=4 width_root=4 green="" dim="" red="" reset=""
+  load_config
+  require_valid_config
+  if [[ ! -t 1 ]]; then
+    for ((i = 0; i < ${#W_NAME[@]}; i++)); do echo "${W_NAME[i]}"; done
+    return 0
+  fi
+  if use_color; then
+    green=$'\033[32m' dim=$'\033[2m' red=$'\033[31m' reset=$'\033[0m'
+  fi
+  for ((i = 0; i < ${#W_NAME[@]}; i++)); do
+    ((${#W_NAME[i]} > width_name)) && width_name=${#W_NAME[i]}
+    ((${#W_ROOT_RAW[i]} > width_root)) && width_root=${#W_ROOT_RAW[i]}
+  done
+  printf "%-${width_name}s  %-${width_root}s  %s\n" NAME ROOT STATUS
+  for ((i = 0; i < ${#W_NAME[@]}; i++)); do
+    if [[ -n "${W_ERRORS[i]}" ]]; then
+      status="${red}✗ invalid${reset}"
+    elif session_running "${W_NAME[i]}"; then
+      status="${green}● running${reset}"
+    else
+      status="${dim}○ stopped${reset}"
+    fi
+    printf "%-${width_name}s  %-${width_root}s  %s\n" "${W_NAME[i]}" "${W_ROOT_RAW[i]}" "$status"
+  done
+}
+
+cmd_pick() {
+  local i running="" stopped="" choice
+  load_config
+  require_valid_config
+  ((${#W_NAME[@]} > 0)) || die "no workspaces yet — create one with \"ws new\""
+  require fzf "https://github.com/junegunn/fzf — or run: ws <workspace>"
+  for ((i = 0; i < ${#W_NAME[@]}; i++)); do
+    if session_running "${W_NAME[i]}"; then
+      running+="● ${W_NAME[i]}"$'\n'
+    else
+      stopped+="○ ${W_NAME[i]}"$'\n'
+    fi
+  done
+  choice=$(printf '%s' "$running$stopped" | fzf --prompt="workspace> " --no-sort --height=~40% --reverse) || return 0
+  find_workspace "${choice#* }"
+  launch "$WS_INDEX" ""
+}
+
+cmd_check() {
+  local i errors="" count=0
+  load_config
+  for ((i = 0; i < ${#W_NAME[@]}; i++)); do
+    errors+=${W_ERRORS[i]}
+  done
+  errors=$CONFIG_ERRORS$errors
+  if [[ -n "$errors" ]]; then
+    printf '%s' "$errors" >&2
+    exit 1
+  fi
+  count=${#W_NAME[@]}
+  echo "$(display_path "$WS_CONFIG"): ok ($count workspace$([[ $count == 1 ]] || echo s))"
+}
+
+write_starter_config() {
+  mkdir -p "$(dirname "$WS_CONFIG")"
+  cat >"$WS_CONFIG" <<'EOF'
+# ws config — run "ws help" for commands, "ws check" to validate.
+#
+# workspaces:
+#   myapp:                        # workspace name, also the tmux session name
+#     root: ~/projects/myapp      # required
+#     startup_window: editor      # optional, defaults to the first window
+#     windows:
+#       - name: editor
+#         cmd: nvim
+#       - name: web
+#         dir: apps/web           # optional, relative to root
+#         cmd: [npm install, npm run dev]
+#       - name: shell
+
+workspaces:
+EOF
+}
+
+cmd_edit() {
+  [[ -f "$WS_CONFIG" ]] || write_starter_config
+  ${VISUAL:-${EDITOR:-vi}} "$WS_CONFIG"
+}
+
+ask() {
+  local prompt=$1 default=${2:-} reply
+  if [[ -n "$default" ]]; then prompt="$prompt [$default]"; fi
+  read -r -p "$prompt: " reply || die "cancelled"
+  echo "${reply:-$default}"
+}
+
+confirm() {
+  local reply
+  read -r -p "$1 [Y/n]: " reply || die "cancelled"
+  [[ -z "$reply" || "$reply" == [yY]* ]]
+}
+
+yaml_quote() {
+  local s=$1 plain='^[A-Za-z_./~][A-Za-z0-9_ ./~@+=-]*$'
+  if [[ $s =~ $plain && "$s" != *" " ]]; then
+    case $s in
+      '~' | true | false | yes | no | on | off | null | True | False | Yes | No | On | Off | Null | TRUE | FALSE | YES | NO | ON | OFF | NULL) ;;
+      *)
+        printf '%s' "$s"
+        return 0
+        ;;
+    esac
+  fi
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
+
+workspace_indent() {
+  local line in_workspaces=""
+  while IFS= read -r line; do
+    if [[ -z "$in_workspaces" ]]; then
+      [[ $line =~ ^workspaces:[[:space:]]*(#.*)?$ ]] && in_workspaces=1
+      continue
+    fi
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    line=${line%%[![:space:]]*}
+    echo "${#line}"
+    return 0
+  done <"$WS_CONFIG"
+  if [[ -z "$in_workspaces" ]] && grep -q '^workspaces:' "$WS_CONFIG"; then
+    die "can't append to $(display_path "$WS_CONFIG"): put \"workspaces:\" on a line of its own"
+  fi
+  echo 2
+}
+
+cmd_new() {
+  local name=${1:-} default_name root_raw root window_name dir_raw cmd startup="" yaml pad i msg
+  local -a names=() dirs=() cmds_for=()
+  [[ -f "$WS_CONFIG" ]] || write_starter_config
+  load_config
+  require_valid_config
+
+  default_name=$(basename "$PWD" | tr -c 'A-Za-z0-9_\n-' '-')
+  while :; do
+    [[ -n "$name" ]] || name=$(ask "Workspace name" "$default_name")
+    msg=""
+    if [[ -z "$name" || "$name" == -* || "$name" == *[.:]* || "$name" == *[[:space:]]* ]]; then
+      msg="use letters, numbers, \"-\" or \"_\" (no spaces, \".\" or \":\")"
+    elif contains "$name" $SUBCOMMANDS; then
+      msg="\"$name\" is a ws command"
+    elif contains "$name" ${W_NAME[@]+"${W_NAME[@]}"}; then
+      msg="a workspace named \"$name\" already exists"
+    fi
+    [[ -z "$msg" ]] && break
+    echo "  $msg" >&2
+    name=""
+  done
+
+  while :; do
+    root_raw=$(ask "Root directory" "$(display_path "$PWD")")
+    root=$(resolve_dir "$root_raw" "") && break
+    echo "  $root" >&2
+  done
+
+  echo "Add windows (leave the name empty when you're done)."
+  while :; do
+    window_name=$(ask "  Window name")
+    [[ -n "$window_name" ]] || break
+    if contains "$window_name" ${names[@]+"${names[@]}"}; then
+      echo "    there's already a window named \"$window_name\"" >&2
+      continue
+    fi
+    while :; do
+      dir_raw=$(ask "    Directory, relative to root (optional)")
+      [[ -z "$dir_raw" ]] && break
+      msg=$(resolve_dir "$dir_raw" "$root") && break
+      echo "    $msg" >&2
+    done
+    cmd=""
+    while :; do
+      i=$(ask "    Command (optional, empty to finish)")
+      [[ -n "$i" ]] || break
+      cmd+="$i"$'\n'
+    done
+    names[${#names[@]}]=$window_name
+    dirs[${#dirs[@]}]=$dir_raw
+    cmds_for[${#cmds_for[@]}]=$cmd
+  done
+
+  if ((${#names[@]} > 1)); then
+    while :; do
+      startup=$(ask "Startup window" "${names[0]}")
+      contains "$startup" "${names[@]}" && break
+      echo "  pick one of: ${names[*]}$(suggest "$startup" "${names[@]}")" >&2
+    done
+    [[ "$startup" == "${names[0]}" ]] && startup=""
+  fi
+
+  pad=$(printf '%*s' "$(workspace_indent)" '')
+  yaml="$pad$(yaml_quote "$name"):"$'\n'
+  yaml+="$pad  root: $(yaml_quote "$root_raw")"$'\n'
+  [[ -n "$startup" ]] && yaml+="$pad  startup_window: $(yaml_quote "$startup")"$'\n'
+  if ((${#names[@]} > 0)); then
+    yaml+="$pad  windows:"$'\n'
+    for ((i = 0; i < ${#names[@]}; i++)); do
+      yaml+="$pad    - name: $(yaml_quote "${names[i]}")"$'\n'
+      [[ -n "${dirs[i]}" ]] && yaml+="$pad      dir: $(yaml_quote "${dirs[i]}")"$'\n'
+      cmd=${cmds_for[i]%$'\n'}
+      if [[ -n "$cmd" && "$cmd" != *$'\n'* ]]; then
+        yaml+="$pad      cmd: $(yaml_quote "$cmd")"$'\n'
+      elif [[ -n "$cmd" ]]; then
+        yaml+="$pad      cmd:"$'\n'
+        while IFS= read -r cmd; do
+          yaml+="$pad        - $(yaml_quote "$cmd")"$'\n'
+        done <<<"$cmd"
+      fi
+    done
+  fi
+
+  printf '\n%s\n' "$yaml"
+  confirm "Add this to $(display_path "$WS_CONFIG")?" || die "nothing was changed"
+  [[ -z "$(tail -c 1 "$WS_CONFIG")" ]] || echo >>"$WS_CONFIG"
+  grep -q '^workspaces:' "$WS_CONFIG" || echo "workspaces:" >>"$WS_CONFIG"
+  printf '%s' "$yaml" >>"$WS_CONFIG"
+  echo "added \"$name\""
+
+  load_config
+  find_workspace "$name"
+  if confirm "Launch it now?"; then
+    launch "$WS_INDEX" ""
+  fi
+}
+
+usage() {
+  cat <<EOF
+ws $WS_VERSION — reusable tmux workspaces
+
+Usage:
+  ws                          pick a workspace with fzf
+  ws <workspace> [--detach]   launch or attach (--detach: start in the background)
+  ws new [workspace]          create a workspace step by step
+  ws ls                       list workspaces and whether they're running
+  ws kill <workspace>         kill a workspace's session
+  ws restart <workspace>      kill and relaunch a workspace
+  ws edit                     open the config in \$EDITOR
+  ws check                    validate the config
+  ws help | version
+
+Config: $(display_path "$WS_CONFIG")
+EOF
+}
+
+main() {
+  case ${1:-} in
+    help | -h | --help) usage ;;
+    version | -v | --version) echo "ws $WS_VERSION" ;;
+    edit) cmd_edit ;;
+    *)
+      check_deps
+      case ${1:-} in
+        "") cmd_pick ;;
+        ls) cmd_ls ;;
+        check) cmd_check ;;
+        new) cmd_new "${2:-}" ;;
+        kill | restart)
+          [[ -n "${2:-}" ]] || die "usage: ws $1 <workspace>"
+          "cmd_$1" "$2"
+          ;;
+        -*) die "unknown option \"$1\" (see \"ws help\")" ;;
+        *) cmd_launch "$@" ;;
+      esac
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
