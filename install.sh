@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly RELEASE_URL="https://github.com/jakescript/tmux-workspaces/releases/latest/download"
+readonly BASE_URL="https://raw.githubusercontent.com/jakescript/tmux-workspaces/main"
 readonly BIN_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 readonly SHARE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ws"
 
@@ -24,14 +24,14 @@ mkdir -p "$BIN_DIR" "$SHARE_DIR"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 
-download "$RELEASE_URL/ws" "$tmp" || die "couldn't download ws from $RELEASE_URL"
+download "$BASE_URL/bin/ws" "$tmp" || die "couldn't download ws from $BASE_URL"
 [[ -s "$tmp" ]] || die "downloaded file is empty"
 chmod +x "$tmp"
 mv "$tmp" "$BIN_DIR/ws"
 echo "installed $("$BIN_DIR/ws" version) to $BIN_DIR/ws"
 
-download "$RELEASE_URL/_ws" "$SHARE_DIR/_ws" &&
-  download "$RELEASE_URL/ws.bash" "$SHARE_DIR/ws.bash" ||
+download "$BASE_URL/completions/_ws" "$SHARE_DIR/_ws" &&
+  download "$BASE_URL/completions/ws.bash" "$SHARE_DIR/ws.bash" ||
   echo "note: couldn't download shell completions (optional)"
 
 missing=""

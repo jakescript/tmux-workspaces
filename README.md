@@ -15,7 +15,7 @@ notes    ~/notes             ○ stopped
 curl -fsSL https://raw.githubusercontent.com/jakescript/tmux-workspaces/main/install.sh | bash
 ```
 
-This installs the latest release to `~/.local/bin/ws` (set `INSTALL_DIR` to change that) and doesn't need sudo. To update, run it again. To uninstall, delete `~/.local/bin/ws`.
+This installs `ws` from `main` to `~/.local/bin/ws` (set `INSTALL_DIR` to change that) and doesn't need sudo. To update, run it again. To uninstall, delete `~/.local/bin/ws`.
 
 Requirements:
 - [tmux](https://github.com/tmux/tmux)
@@ -70,14 +70,6 @@ source ~/.local/share/ws/ws.bash
 ```
 
 If you cloned the repo, point at its `completions/` folder instead.
-
-## Releasing
-
-1. Bump `WS_VERSION` in `bin/ws` and commit.
-2. Push, then publish the release. This creates the git tag and attaches the files that `install.sh` downloads:
-   ```bash
-   gh release create v0.1.0 bin/ws completions/_ws completions/ws.bash --generate-notes
-   ```
 
 ## License
 
