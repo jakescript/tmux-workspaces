@@ -1,0 +1,34 @@
+#compdef ws
+
+_ws_workspaces() {
+  local -a workspaces
+  workspaces=(${(f)"$(ws ls 2>/dev/null)"})
+  _describe -t workspaces 'workspace' workspaces
+}
+
+_ws() {
+  local -a commands=(
+    'new:create a workspace step by step'
+    'ls:list workspaces and whether they are running'
+    'kill:kill a workspace session'
+    'restart:kill and relaunch a workspace'
+    'edit:open the config in $EDITOR'
+    'check:validate the config'
+    'help:show help'
+    'version:show version'
+  )
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'command' commands
+    _ws_workspaces
+    return
+  fi
+
+  case $words[2] in
+    kill|restart) (( CURRENT == 3 )) && _ws_workspaces ;;
+    new|ls|edit|check|help|version) ;;
+    *) (( CURRENT == 3 )) && _values 'option' '--detach[start in the background]' ;;
+  esac
+}
+
+_ws "$@"
